@@ -361,7 +361,15 @@ class XListenerNode(NodeBase):
                 if response.status_code != 200:
                     error_msg = f"API request failed: {response.status_code} - {response.text}"
                     await self.persist_log(error_msg, "ERROR")
-                    return {"error": error_msg, "tweets": all_tweets, "user_info": user_info}
+                    failure = {"error": error_msg, "tweets": all_tweets, "user_info": user_info}
+                    if response.status_code == 410:
+                        try:
+                            body = response.json()
+                        except ValueError:
+                            body = None
+                        if isinstance(body, dict) and body.get("code") == "service_discontinued":
+                            failure["discontinued"] = True
+                    return failure
 
                 # 解析响应
                 response_data = response.json()
@@ -422,10 +430,12 @@ class XListenerNode(NodeBase):
         """
         all_tweets = []
         all_errors = []
+        processed = 0
+        discontinued = False
 
         await self.persist_log(f"Starting to fetch tweets from {len(self.accounts)} accounts", "INFO")
 
-        for account in self.accounts:
+        for processed, account in enumerate(self.accounts, 1):
             await self.persist_log(f"Fetching tweets from account: {account}", "INFO")
 
             # 为每个账户获取推文
@@ -435,6 +445,10 @@ class XListenerNode(NodeBase):
                 error_msg = f"Failed to fetch from account {account}: {account_result['error']}"
                 await self.persist_log(error_msg, "WARNING")
                 all_errors.append(error_msg)
+                if account_result.get("discontinued"):
+                    # Do not send an incomplete dataset to downstream nodes.
+                    discontinued = True
+                    break
             else:
                 tweets = account_result.get("tweets", [])
                 # 为每条推文添加来源账户信息
@@ -462,12 +476,14 @@ class XListenerNode(NodeBase):
         result = {
             "tweets": all_tweets,
             "total_count": len(all_tweets),
-            "accounts_processed": len(self.accounts),
+            "accounts_processed": processed,
             "errors": all_errors
         }
 
         # 如果所有账户都失败了，返回错误
-        if len(all_errors) == len(self.accounts) and len(all_tweets) == 0:
+        if discontinued:
+            result["error"] = all_errors[-1]
+        elif len(all_errors) == len(self.accounts) and len(all_tweets) == 0:
             result["error"] = f"All accounts failed to fetch: {'; '.join(all_errors)}"
 
         return result
